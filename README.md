@@ -18,13 +18,15 @@ Most scripts query public data sources ([RIPEstat](https://stat.ripe.net), the R
 | `ripe_ip_checker.py` | Pre-purchase due-diligence report for IPv4 ranges in the RIPE region: ownership, transfers, routing history, RPKI/IRR, reputation, geolocation, past usage, compliance and fragmentation. |
 | `ssl_checker.py` | Checks the SSL/TLS certificate of one or many websites: expiry, invalid/self-signed/wrong-host certificates, missing intermediate (incomplete chain) and DNS failures. Shows a table with issuer and days left, can alert by webhook or e-mail, run on a schedule in the background, and dump certificates as PEM plus decoded text. In scheduled mode it keeps a state file and reports (and alerts) only when a site's status changes or its certificate is replaced, so unchanged runs stay silent. |
 | `cve_checker.py` | Latest published CVEs from NVD and CIRCL, ranked by real-world risk: CISA KEV (exploited now) first, then EPSS exploitation probability, then CVSS score. Filter by days, keyword, severity or score; table or JSON output. |
+| `dns_checker.py` | DNS server security checker, for domains/servers you're authorized to test. Speaks raw DNS wire format (no external library): zone-transfer (AXFR) testing, open-recursion/amplification risk, DNSSEC (DNSKEY/RRSIG, AD bit, NSEC zone-walk exposure), cache snooping, version/hostname disclosure (CHAOS queries), wildcard-record detection, EDNS0/TCP-53 hygiene, and a TCP exposure scan of the nameserver host (SSH banner plus other common services). Findings are ranked CRITICAL→INFO with an explanation and fix; `--json` for machine-readable output, non-zero exit on HIGH/CRITICAL findings for CI. |
 | `ipx.py` | All-in-one network diagnostics (Linux, no root needed): traceroute over ICMP or UDP, with per-hop ASN/org/country (`--asn`), path MTU discovery (`--mtu`), protocol/host comparison (`--compare`), live per-hop stats with sparklines (`--live`), ping with stats (`--ping`, or a TCP port ping with `--ping --port N` when ICMP is blocked), an nc-style TCP/UDP port check (`--port N`), an `nc -l` style TCP listener (`-l PORT`) and port scan (`--scan`, `--open`). Uses only the standard library. A single-binary Go port lives in [`ipx-go/`](ipx-go/) (prebuilt Linux amd64/arm64 on the [Releases](https://github.com/dcenterd/IPTools/releases) page). |
 | `pcap_analyzer.py` | Packet-capture debugger (`.pcap`, `.pcapng`, `.gz`; standard library only). Text dashboard or `--html` report with charts, a conversation map and clickable per-host cards (clickable traffic-over-time bars with per-window details, KPI cards and donut slices that jump to their sections, networks table with linked IPs, back-to-top button); `--json`. Covers layers 1-7 plus: **expert findings with packet numbers and ready-to-paste Wireshark filters**; per-flow TCP health (handshake/RTT, retransmissions, dup-ACKs, zero-window, resets) with ladder diagrams, throughput and sequence graphs; latency tables (TCP handshake, DNS, TLS, HTTP); path/MTU checks (MSS, ICMP fragmentation-needed, PMTU black holes); L2 discovery (LLDP/CDP neighbours, STP changes, DHCP problems, ARP sweeps/storms, duplicate IPs, broadcast storms); TLS certificates (expiry, self-signed, weak key/signature, name mismatch), JA3 fingerprints and beaconing detection; `--whois` for ASN/org/country. Filters (`--host --port --proto --flow --from --to`) narrow the analysis and `--extract` writes the selection to a new pcap. |
+| `tzsp_receiver.py` | Receives a MikroTik packet-sniffer stream (TZSP, UDP 37008; standard library only) and writes a normal pcap for `pcap_analyzer.py` or Wireshark. Stop by Ctrl+C, `-d` seconds or `-c` packets; `--source` limits it to one router; `--analyze` runs the analyzer afterwards. |
 
 ## Requirements
 
 - Python 3.8+
-- `requests` (all scripts except `ripe_ip_checker.py`, `ssl_checker.py`, `cve_checker.py` and `pcap_analyzer.py`, which use only the standard library)
+- `requests` (all scripts except `ripe_ip_checker.py`, `ssl_checker.py`, `cve_checker.py`, `pcap_analyzer.py` and `tzsp_receiver.py`, which use only the standard library)
 
 ```sh
 git clone https://github.com/dcenterd/IPTools.git
@@ -83,11 +85,20 @@ SSL_WEBHOOKS=<url> ./ssl_checker.py -f sites.txt --check-revocation --every 6h  
 ./pcap_analyzer.py capture.pcap --whois                # + who owns the IPs (ASN/org/country)
 ./pcap_analyzer.py capture.pcap --host 10.0.0.5 --port 443 --from +30 --to +90   # narrow the analysis
 ./pcap_analyzer.py capture.pcap --flow 10.0.0.5:40000,93.184.216.34:80 --extract flow.pcap   # cut one conversation for Wireshark
+# MikroTik packet sniffer -> pcap (router: /tool sniffer set streaming-enabled=yes streaming-server=<this-host> filter-stream=yes
+#   filter-interface=ether1 filter-ip-address=!<this-host>; then /tool sniffer start)
+./tzsp_receiver.py -o capture.pcap -d 60 --analyze
 
 # newest CVEs, riskiest first
 ./cve_checker.py --days 7 --severity high
 ./cve_checker.py --keyword "PHP before" --days 30
 ./cve_checker.py --kev                     # only actively exploited
+
+# DNS server security check (domains/servers you're authorized to test)
+./dns_checker.py example.com                       # resolves NS records, tests each one
+./dns_checker.py example.com --server 1.1.1.1       # test one specific server instead
+./dns_checker.py example.com --no-scan              # skip the TCP/SSH exposure scan
+./dns_checker.py example.com --json > report.json
 
 # traceroute / ping / MTU / port check+scan (Linux, no root)
 # prerequisites: Linux, python3 >= 3.8 (standard library only) and the system `ping` (iputils;

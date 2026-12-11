@@ -448,6 +448,27 @@ def gather(resource):
     return data
 
 
+def short(text, limit):
+    text = text or "-"
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def print_table(headers, rows, indent="  "):
+    """Print rows (lists of strings) as a boxed table."""
+    widths = [max(len(x) for x in col) for col in zip(headers, *rows)]
+    line = indent + "+" + "+".join("-" * (w + 2) for w in widths) + "+"
+
+    def fmt(cells):
+        return indent + "|" + "|".join(f" {c.ljust(w)} " for c, w in zip(cells, widths)) + "|"
+
+    print(line)
+    print(fmt(headers))
+    print(line)
+    for row in rows:
+        print(fmt(row))
+    print(line)
+
+
 def render_history(h):
     print("History")
     if "error" in h:
@@ -457,11 +478,11 @@ def render_history(h):
           + (f"; organisations {', '.join(h['organisations'])}: {h['organisation_versions']} versions"
              if h["organisations"] else ""))
     print("  (admin-c / tech-c are hidden by the RIPE Database in past versions)\n")
-    width = max((len(c["object"]) for c in h["contacts"]), default=0)
-    for c in h["contacts"]:
-        first = (c["first_seen"] or "?")[:10]
-        last = "current" if c["current"] else (c["last_seen"] or "?")[:10]
-        print(f"  {first} .. {last:<10}  {c['object']:<{width}}  {c['attribute']:<13} {c['value']}")
+    rows = [[(c["first_seen"] or "?")[:10],
+             "current" if c["current"] else (c["last_seen"] or "?")[:10],
+             c["object"], c["attribute"], short(c["value"], 50)] for c in h["contacts"]]
+    if rows:
+        print_table(["FROM", "UNTIL", "OBJECT", "ATTRIBUTE", "VALUE"], rows)
     print()
 
 
@@ -473,32 +494,32 @@ def render_owners(o):
     elif not tr["transfers"]:
         print("  no transfer recorded for this resource")
     else:
+        rows = []
         for t in tr["transfers"]:
-            kind = "merger/acquisition" if t["type"] == "MERGER_ACQUISITION" else "transfer"
-            rirs = f"  [{t['from_rir']} -> {t['to_rir']}]" if t["from_rir"] != t["to_rir"] else ""
+            kind = "merger" if t["type"] == "MERGER_ACQUISITION" else "transfer"
+            if t["from_rir"] != t["to_rir"]:
+                kind += f" {t['from_rir'] or '?'} -> {t['to_rir'] or '?'}"
             src = (t["from"] or "?") + (f" ({t['from_country']})" if t["from_country"] else "")
             dst = (t["to"] or "?") + (f" ({t['to_country']})" if t["to_country"] else "")
-            print(f"  {t['date']}  {kind}{rirs}: {', '.join(t['resources'])}")
-            print(f"{'':<14}from: {src}")
-            print(f"{'':<14}to  : {dst}")
+            rows.append([t["date"], kind, short(", ".join(t["resources"]), 40), short(src, 45), short(dst, 45)])
+        print_table(["DATE", "TYPE", "RESOURCE", "FROM", "TO"], rows)
 
     print("\nRegistration history (RIPE Database)")
     reg = o["registration"]
     if "error" in reg:
         print(f"  {reg['error']}")
     else:
-        print(f"  {reg['object']}: {reg['versions']} versions\n")
+        print(f"  {reg['object']}: {reg['versions']} versions")
+        rows = []
         for p in reg["periods"]:
-            first = (p["from"] or "?")[:10]
-            last = (p["until"] or "")[:10] or "current"
-            org = f"{p['org']} ({p['org_name']})" if p["org"] and p["org_name"] else (p["org"] or "-")
-            print(f"  {first} .. {last:<10}  {p['netname'] or '-'}  [{p['country'] or '-'}, {p['status'] or '-'}]")
-            print(f"{'':<26}org: {org}")
-            if p["descr"]:
-                print(f"{'':<26}descr: {p['descr']}")
+            org = f"{p['org']} ({p['org_name']})" if p["org"] and p["org_name"] else p["org"]
+            rows.append([(p["from"] or "?")[:10], (p["until"] or "")[:10] or "current",
+                         short(p["netname"], 25), p["country"] or "-", short(p["status"], 20),
+                         short(org, 60), short(p["descr"], 40)])
+        print_table(["FROM", "UNTIL", "NETNAME", "CC", "STATUS", "ORG", "DESCR"], rows)
         oldest = reg["periods"][-1]["from"] if reg["periods"] else None
         if oldest and not reg["object"].startswith("aut-num"):
-            print(f"\n  The object's history starts {oldest[:10]}; a transfer or split usually creates a new"
+            print(f"  The object's history starts {oldest[:10]}; a transfer or split usually creates a new"
                   " object,\n  so earlier holders are in the transfers above or on the covering range.")
 
     print("\nOrigin ASNs (BGP)")
@@ -508,11 +529,14 @@ def render_owners(o):
     elif not bgp["origins"]:
         print("  never seen in BGP")
     else:
+        rows = []
         for a in bgp["origins"]:
-            last = "now" if a["announced_now"] else a["last_seen"]
-            print(f"  {a['first_seen']} .. {last:<10}  {a['asn']:<10} {a['name'] or '(no name: ASN no longer registered?)'}")
-            for p in a["prefixes"]:
-                print(f"{'':<26}{p['prefix']}  ({p['first_seen']} .. {p['last_seen']})")
+            name = short(a["name"] or "(no name: ASN no longer registered?)", 45)
+            for i, p in enumerate(a["prefixes"]):
+                rows.append([a["asn"] if i == 0 else "", name if i == 0 else "", p["prefix"],
+                             p["first_seen"], "now" if a["announced_now"] and p["last_seen"] == a["last_seen"]
+                             else p["last_seen"]])
+        print_table(["ASN", "NAME", "PREFIX", "FIRST SEEN", "LAST SEEN"], rows)
     print()
 
 

@@ -60,6 +60,9 @@ pip install -r requirements.txt
 # abuse / admin / tech contacts
 ./whois-contacts.py 193.0.0.1
 ./whois-contacts.py AS3333
+./whois-contacts.py AS3333 --history                    # every contact seen in past versions (RIPE only)
+./whois-contacts.py 193.0.0.1 --history --history-limit 20  # only the last 20 versions
+./whois-contacts.py 194.187.196.0/22 --owners           # previous holders: transfers, registration history, origin ASNs
 
 # prefix lists per country (2-letter ISO codes, GB for the UK)
 ./country2subnet.py IR AM TR

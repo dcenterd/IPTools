@@ -23,6 +23,13 @@
 # curl (HTTP check), curl + jq (RDAP fallback
 # and server locations; set IPINFO_TOKEN for higher ipinfo.io limits).
 
+# Started by another shell ("zsh mailx", "sh mailx")? Re-run under bash. This
+# line is plain POSIX sh, so zsh, dash and others can all read it.
+if [ -z "${BASH_VERSION:-}" ]; then
+  command -v bash >/dev/null 2>&1 && exec bash "$0" "$@"
+  echo "This script needs bash; install bash and run: bash $0" >&2; exit 3
+fi
+
 # bash 4+ is needed (lowercase ${x,,}, mapfile); macOS ships bash 3.2.
 if [[ -z ${BASH_VERSINFO:-} || ${BASH_VERSINFO[0]} -lt 4 ]]; then
   echo "This script needs bash 4 or newer (found ${BASH_VERSION:-unknown})." >&2

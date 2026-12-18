@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Written by Zareh Kasparian
+#
 # mailx - registrar, status, expiry, owner email, NS, MX and A records, plus the
 # company behind the DNS, mail and web servers, for one or
 # more domains, shown in one table.

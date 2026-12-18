@@ -1,6 +1,6 @@
 # IPTools
 
-Small collection of Python network utilities for IP/ASN research and MikroTik address-list automation.
+Small collection of network utilities (mostly Python, plus one bash script) for IP/ASN research, domain checks and MikroTik address-list automation.
 
 Most scripts query public data sources ([RIPEstat](https://stat.ripe.net), the RIPE Database and the RIR delegated statistics), so they need internet access but no API keys.
 
@@ -21,11 +21,13 @@ Most scripts query public data sources ([RIPEstat](https://stat.ripe.net), the R
 | `dns_checker.py` | DNS server security checker, for domains/servers you're authorized to test. Speaks raw DNS wire format (no external library): zone-transfer (AXFR) testing, open-recursion/amplification risk, DNSSEC (DNSKEY/RRSIG, AD bit, NSEC zone-walk exposure), cache snooping, version/hostname disclosure (CHAOS queries), wildcard-record detection, EDNS0/TCP-53 hygiene, and a TCP exposure scan of the nameserver host (SSH banner plus other common services). Findings are ranked CRITICAL→INFO with an explanation and fix; `--json` for machine-readable output, non-zero exit on HIGH/CRITICAL findings for CI. |
 | `ipx.py` | All-in-one network diagnostics (Linux, no root needed): traceroute over ICMP or UDP, with per-hop ASN/org/country (`--asn`), path MTU discovery (`--mtu`), protocol/host comparison (`--compare`), live per-hop stats with sparklines (`--live`), ping with stats (`--ping`, or a TCP port ping with `--ping --port N` when ICMP is blocked), an nc-style TCP/UDP port check (`--port N`), an `nc -l` style TCP listener (`-l PORT`) and port scan (`--scan`, `--open`). Uses only the standard library. |
 | `pcap_analyzer.py` | Packet-capture debugger (`.pcap`, `.pcapng`, `.gz`; standard library only). Text dashboard or `--html` report with charts, a conversation map and clickable per-host cards (clickable traffic-over-time bars with per-window details, KPI cards and donut slices that jump to their sections, networks table with linked IPs, back-to-top button); `--json`. Covers layers 1-7 plus: **expert findings with packet numbers and ready-to-paste Wireshark filters**; per-flow TCP health (handshake/RTT, retransmissions, dup-ACKs, zero-window, resets) with ladder diagrams, throughput and sequence graphs; latency tables (TCP handshake, DNS, TLS, HTTP); path/MTU checks (MSS, ICMP fragmentation-needed, PMTU black holes); L2 discovery (LLDP/CDP neighbours, STP changes, DHCP problems, ARP sweeps/storms, duplicate IPs, broadcast storms); TLS certificates (expiry, self-signed, weak key/signature, name mismatch), JA3 fingerprints and beaconing detection; `--whois` for ASN/org/country. Filters (`--host --port --proto --flow --from --to`) narrow the analysis and `--extract` writes the selection to a new pcap. |
+| `mailx` | Domain report (bash) for one or many domains, in one table: registrar, domain status, registration and expiry dates (with age and days left), owner e-mail (or "redacted" when hidden), which WHOIS/RDAP servers answered, and the DNS, mail and web servers grouped by the company that runs them (ASN) and their location (country, city). Also the HTTP status with the full redirect chain for the domain and `www`, and the SSL certificate's issuer, expiry, trust and whether it covers `www`. Picks a wide table when it fits the terminal, otherwise an 80-column Field/Value layout (`-w` / `-v` to force one). |
 | `tzsp_receiver.py` | Receives a MikroTik packet-sniffer stream (TZSP, UDP 37008; standard library only) and writes a normal pcap for `pcap_analyzer.py` or Wireshark. Stop by Ctrl+C, `-d` seconds or `-c` packets; `--source` limits it to one router; `--analyze` runs the analyzer afterwards. |
 
 ## Requirements
 
 - Python 3.8+
+- `mailx` (bash script): `dig`, `whois`, `awk`, `timeout`; optional `curl` + `jq` (HTTP check, RDAP fallback, server locations) and `openssl` (SSL check). Debian/Ubuntu: `apt install dnsutils whois curl jq openssl`
 - `requests` (all scripts except `ripe_ip_checker.py`, `ssl_checker.py`, `cve_checker.py`, `pcap_analyzer.py` and `tzsp_receiver.py`, which use only the standard library)
 
 ```sh
@@ -93,6 +95,15 @@ SSL_WEBHOOKS=<url> ./ssl_checker.py -f sites.txt --check-revocation --every 6h  
 ./cve_checker.py --days 7 --severity high
 ./cve_checker.py --keyword "PHP before" --days 30
 ./cve_checker.py --kev                     # only actively exploited
+
+# domain report: registrar, status, dates, owner, WHOIS source, DNS/mail/web servers
+#   with provider and location, HTTP redirects, SSL certificate
+./mailx example.com example.org
+./mailx -f domains.txt                     # one domain per line, # comments allowed
+./mailx -v -f domains.txt > report.txt     # narrow layout, saved to a file
+./mailx -w example.com                     # wide layout (one row per domain)
+./mailx -r 1.1.1.1 -t 5 example.com        # ask a specific resolver, 5 s timeout per lookup
+IPINFO_TOKEN=<token> ./mailx -f domains.txt   # higher ipinfo.io limits for server locations
 
 # DNS server security check (domains/servers you're authorized to test)
 ./dns_checker.py example.com                       # resolves NS records, tests each one

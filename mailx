@@ -23,6 +23,13 @@
 # curl (HTTP check), curl + jq (RDAP fallback
 # and server locations; set IPINFO_TOKEN for higher ipinfo.io limits).
 
+# bash 4+ is needed (lowercase ${x,,}, mapfile); macOS ships bash 3.2.
+if [[ -z ${BASH_VERSINFO:-} || ${BASH_VERSINFO[0]} -lt 4 ]]; then
+  echo "This script needs bash 4 or newer (found ${BASH_VERSION:-unknown})." >&2
+  echo "macOS: brew install bash, then run it with that bash." >&2
+  exit 3
+fi
+
 set -uo pipefail
 
 TIMEOUT=10
@@ -53,14 +60,113 @@ DOMAINS+=("$@")
 [[ ${#DOMAINS[@]} -gt 0 ]] || usage 2
 
 # ---------------------------------------------------------------- tool checks
-need=(dig whois awk timeout)
-missing=()
-for t in "${need[@]}"; do command -v "$t" >/dev/null 2>&1 || missing+=("$t"); done
-if [[ ${#missing[@]} -gt 0 ]]; then
-  echo "Missing required tool(s): ${missing[*]}" >&2
-  echo "Debian/Ubuntu: sudo apt install dnsutils whois   RHEL: sudo dnf install bind-utils whois" >&2
-  exit 3
-fi
+# Required tools stop the script when missing; optional ones only switch off a
+# feature. Anything missing is listed with the package that provides it, and on
+# a terminal the user is asked whether to install it now (with sudo when not
+# root). Without a terminal (cron, pipes) the install command is only printed.
+
+PKG_MGR=""
+for pm in apt-get dnf yum zypper apk pacman brew; do
+  command -v "$pm" >/dev/null 2>&1 && { PKG_MGR=$pm; break; }
+done
+
+pkg_for() {  # pkg_for TOOL -> package name for this system's package manager
+  case "$1:$PKG_MGR" in
+    dig:apt-get)            echo dnsutils ;;
+    dig:dnf|dig:yum|dig:zypper) echo bind-utils ;;
+    dig:apk)                echo bind-tools ;;
+    dig:pacman|dig:brew)    echo bind ;;
+    timeout:brew)           echo coreutils ;;
+    timeout:*)              echo coreutils ;;
+    awk:*)                  echo gawk ;;
+    iso-codes:*)            echo iso-codes ;;
+    *)                      echo "$1" ;;
+  esac
+}
+
+install_cmd() {  # install_cmd PKG... -> the command line to install them
+  local sudo=""
+  [[ $(id -u) -ne 0 && $PKG_MGR != brew ]] && sudo="sudo "
+  case $PKG_MGR in
+    apt-get) echo "${sudo}apt-get update -qq && ${sudo}apt-get install -y $*" ;;
+    dnf|yum) echo "${sudo}$PKG_MGR install -y $*" ;;
+    zypper)  echo "${sudo}zypper --non-interactive install $*" ;;
+    apk)     echo "${sudo}apk add $*" ;;
+    pacman)  echo "${sudo}pacman -S --needed --noconfirm $*" ;;
+    brew)    echo "brew install $*" ;;
+  esac
+}
+
+check_tools() {
+  local req=() opt=() t p pkgs=() cmd ans
+  for t in dig whois awk timeout; do command -v "$t" >/dev/null 2>&1 || req+=("$t"); done
+  command -v curl    >/dev/null 2>&1 || opt+=("curl")
+  command -v jq      >/dev/null 2>&1 || opt+=("jq")
+  command -v openssl >/dev/null 2>&1 || opt+=("openssl")
+  [[ -r /usr/share/iso-codes/json/iso_3166-1.json ]] || opt+=("iso-codes")
+  [[ ${#req[@]} -eq 0 && ${#opt[@]} -eq 0 ]] && return 0
+
+  {
+    echo "Some tools this script uses are not installed:"
+    for t in "${req[@]}"; do
+      case $t in
+        dig)     echo "  - dig      (required) DNS lookups: NS, MX and A records" ;;
+        whois)   echo "  - whois    (required) registrar, status, dates and owner" ;;
+        awk)     echo "  - awk      (required) parsing and table output" ;;
+        timeout) echo "  - timeout  (required) stops lookups that hang" ;;
+      esac
+    done
+    for t in "${opt[@]}"; do
+      case $t in
+        curl)      echo "  - curl      (optional) HTTP status, RDAP backup, server locations" ;;
+        jq)        echo "  - jq        (optional) RDAP backup and server locations" ;;
+        openssl)   echo "  - openssl   (optional) SSL certificate check" ;;
+        iso-codes) echo "  - iso-codes (optional) full country names (otherwise only the code, e.g. US)" ;;
+      esac
+    done
+  } >&2
+
+  # one package per tool, without duplicates (pure bash: awk may be missing)
+  local -A seen=()
+  for t in "${req[@]}" "${opt[@]}"; do
+    p=$(pkg_for "$t"); [[ -n ${seen[$p]:-} ]] || { seen[$p]=1; pkgs+=("$p"); }
+  done
+
+  if [[ -z $PKG_MGR ]]; then
+    echo "No known package manager found: install these packages by hand: ${pkgs[*]}" >&2
+  else
+    cmd=$(install_cmd "${pkgs[@]}")
+    # Ask only when someone is at a terminal; read from /dev/tty so it works
+    # even when the report itself is redirected to a file.
+    if ( : </dev/tty ) 2>/dev/null; then
+      printf 'Install them now with:\n  %s\nProceed? [y/N] ' "$cmd" >&2
+      read -r ans </dev/tty || ans=""
+      if [[ ${ans,,} == y || ${ans,,} == yes ]]; then
+        if bash -c "$cmd" >&2; then
+          echo "Installed." >&2
+        else
+          echo "Installation failed; see the messages above." >&2
+        fi
+      else
+        echo "Skipped. To install later run:  $cmd" >&2
+      fi
+    else
+      echo "To install them run:  $cmd" >&2
+    fi
+  fi
+
+  # Re-check after a possible install: required tools must now be present.
+  hash -r
+  req=()
+  for t in dig whois awk timeout; do command -v "$t" >/dev/null 2>&1 || req+=("$t"); done
+  if [[ ${#req[@]} -gt 0 ]]; then
+    echo "Cannot continue without: ${req[*]}" >&2
+    exit 3
+  fi
+  echo "" >&2
+}
+check_tools
+
 HAVE_RDAP=0
 command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 && HAVE_RDAP=1
 # Debian/Ubuntu whois prints "Using server X." with --verbose: that is how the
@@ -490,12 +596,45 @@ ssl_status() {  # ssl_status DOMAIN -> lines joined with ";"
   printf '%s\n' "${out[@]}" | paste -sd';' -
 }
 
+# ---------------------------------------------------------------- progress
+# One-line progress bar on stderr, only when stderr is a terminal: the report on
+# stdout stays clean, and logs/cron output get plain "Checking ..." lines.
+STEPS_PER_DOMAIN=7
+TOTAL_STEPS=$(( ${#DOMAINS[@]} * STEPS_PER_DOMAIN ))
+PROGRESS=0; [[ -t 2 ]] && PROGRESS=1
+START_TIME=$SECONDS
+if [[ ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} =~ [Uu][Tt][Ff]-?8 ]]; then BAR_ON="█"; BAR_OFF="░"
+else BAR_ON="#"; BAR_OFF="-"; fi
+
+mmss() { printf '%d:%02d' $(( $1 / 60 )) $(( $1 % 60 )); }
+
+progress() {  # progress STEPS_DONE DOMAIN_NO DOMAIN LABEL
+  (( PROGRESS )) || return 0
+  local done=$1 n=$2 dom=$3 label=$4 pct fill bar="" i cols elapsed eta="" line
+  pct=$(( done * 100 / TOTAL_STEPS ))
+  fill=$(( done * 24 / TOTAL_STEPS ))
+  for ((i=0; i<24; i++)); do (( i < fill )) && bar+=$BAR_ON || bar+=$BAR_OFF; done
+  elapsed=$(( SECONDS - START_TIME ))
+  (( done > 0 && done < TOTAL_STEPS )) && eta="  ETA $(mmss $(( elapsed * (TOTAL_STEPS - done) / done )))"
+  line=$(printf '[%s] %3d%%  %d/%d  %s: %s  %s%s' "$bar" "$pct" "$n" "${#DOMAINS[@]}" "$dom" "$label" "$(mmss "$elapsed")" "$eta")
+  cols=$(tput cols 2>/dev/null || echo 80)
+  printf '\r\033[K%s' "${line:0:cols-1}" >&2
+}
+
+progress_done() { (( PROGRESS )) && printf '\r\033[K' >&2; return 0; }
+trap 'progress_done; exit 130' INT TERM
+
 # ---------------------------------------------------------------- collect
 ROWS="Domain	Registrar	Domain Status	Registration Date	Expiry Date	Owner Email	WHOIS Source	DNS Servers	Mail Servers	Web Servers	HTTP Status	SSL Certificate"$'\n'
+n=0
 for d in "${DOMAINS[@]}"; do
   d=${d,,}; d=${d%.}
-  echo "Checking $d ..." >&2
+  base=$(( n * STEPS_PER_DOMAIN )); n=$(( n + 1 ))
+  (( PROGRESS )) || echo "Checking $d ..." >&2
+
+  progress $(( base + 0 )) "$n" "$d" "WHOIS / RDAP"
   IFS=$US read -r reg st exp em cr wsrc <<<"$(get_registration "$d")"
+  progress $(( base + 1 )) "$n" "$d" "DNS records"
   if ! domain_exists "$d"; then
     if [[ $reg == "N/A" && ( $st == "N/A" || $st == "lookup failed" ) ]]; then
       st="NXDOMAIN - likely not registered"
@@ -508,8 +647,20 @@ for d in "${DOMAINS[@]}"; do
     continue
   fi
   ns=$(get_ns "$d"); mx=$(get_mx "$d"); a=$(get_a "$d")
-  ROWS+="$d	$reg	$st	$cr	$exp	$em	$wsrc	$(servers_grouped "$ns")	$(servers_grouped "$mx")	$(servers_grouped "$a")	$(web_status "$d")	$(ssl_status "$d")"$'\n'
+  progress $(( base + 2 )) "$n" "$d" "DNS server providers"
+  dns_cell=$(servers_grouped "$ns")
+  progress $(( base + 3 )) "$n" "$d" "mail server providers"
+  mail_cell=$(servers_grouped "$mx")
+  progress $(( base + 4 )) "$n" "$d" "web server providers"
+  web_cell=$(servers_grouped "$a")
+  progress $(( base + 5 )) "$n" "$d" "HTTP status"
+  http_cell=$(web_status "$d")
+  progress $(( base + 6 )) "$n" "$d" "SSL certificate"
+  ssl_cell=$(ssl_status "$d")
+  ROWS+="$d	$reg	$st	$cr	$exp	$em	$wsrc	$dns_cell	$mail_cell	$web_cell	$http_cell	$ssl_cell"$'\n'
 done
+progress "$TOTAL_STEPS" "$n" "done" "building table"
+progress_done
 
 # ---------------------------------------------------------------- render
 # Plain-text fixed-width table (view in a

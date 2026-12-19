@@ -3118,7 +3118,7 @@ def build_report(a, path, topn, whois=None, traces=None, filter_desc=None):
             [(fmt_ep(fl.ep[0]), fmt_ep(fl.ep[1]), fl.max_seg, fl.retrans, ", ".join(str(p) for p in fl.pk[:6])) for fl in holes[:topn]])
     R.kv(s, "Largest TCP segment seen", "%d bytes" % max((fl.max_seg for fl in a.tcp_flows.values()), default=0))
     R.kv(s, "Frames larger than 1514 bytes", "{:,} (GRO/TSO offload in the capture, or jumbo frames)".format(sum(1 for x in a.sizes if x > 1514)))
-    R.note(s, "Pair this with 'ipx --mtu <host>' to measure the real path MTU towards a suspect destination.")
+    R.note(s, "Pair this with 'netdiag.py --mtu <host>' to measure the real path MTU towards a suspect destination.")
 
     # ---- flow traces (second pass over the file)
     if traces:

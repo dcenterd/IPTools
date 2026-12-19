@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ipx - network diagnostic toolkit: traceroute, ping, path MTU and port scan.
+"""netdiag - network diagnostic toolkit: traceroute, ping, path MTU and port scan.
 
 Probe types (none need root; Linux):
   icmp  system `ping` with a limited TTL
@@ -11,15 +11,16 @@ Extras:
   --compare  compare ICMP/UDP paths to one host, or several hosts side by side
   --live     keep probing every hop and show live stats + sparklines
   --ping     ICMP ping with stats, instead of tracing; with --port N a TCP port ping
+  --ping-port N  TCP port ping (shorthand for --ping --port N)
   --port N   nc-style check of one TCP and/or UDP port (-T / -U pick one), instead of tracing
   --scan     TCP/UDP port scan (many ports), instead of tracing
   -l PORT    listen on a TCP port like `nc -l` (no host needed; stdin <-> connection)
-  --open     find open ports on both TCP and UDP (confirmed-open only)
+  --open-only  with --scan: list only confirmed-open ports (hide UDP open|filtered)
 
-Usage: ipx.py <host> [host ...] [-P icmp|udp | -U]  |  --port N [-T] [-U]
+Usage: netdiag.py <host> [host ...] [-P icmp|udp | -U]  |  --port N [-T] [-U]
                      [--asn] [--mtu] [--compare [--protos icmp,udp]] [--live]
-                     [--ping [-c N] [--port N]] [--scan [PORTS] [--scan-proto tcp,udp] | --open]
-       ipx.py -l PORT [--bind ADDR]
+                     [--ping [-c N] [--port N] | --ping-port N] [--scan [PORTS] [--scan-proto tcp,udp] [--open-only | --show-closed]]
+       netdiag.py -l PORT [--bind ADDR]
 """
 import sys
 
@@ -101,7 +102,7 @@ def probe_udp(target, ttl, timeout, port):
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, ttl)
         sock.setsockopt(socket.SOL_IP, IP_RECVERR, 1)
         start = time.monotonic()
-        sock.sendto(b"ipx", (target, port))
+        sock.sendto(b"netdiag", (target, port))
         poller = select.poll()
         poller.register(sock, select.POLLERR | select.POLLIN)
         if not poller.poll(timeout * 1000):
@@ -526,13 +527,14 @@ def run_ping(args, target):
     if tcp and args.proto == "udp":
         sys.exit("error: a port ping is TCP only (UDP has no handshake to time); drop -U")
     kind = f"TCP:{args.port}" if tcp else "ICMP"
+    count = args.count or args.ping_count   # --count works here too, not only in --live
     w = bar_width()
     print(f"{BOLD}{CYAN}Ping{RESET} {MAGENTA}{target}{RESET} via {YELLOW}{kind}{RESET}, "
-          f"{args.ping_count} probes\n")
+          f"{count} probes\n")
     rtts, sent, refused = [], 0, 0
-    sys.stdout.write(bar(0, args.ping_count, w, "Pinging"))
+    sys.stdout.write(bar(0, count, w, "Pinging"))
     try:
-        for seq in range(1, args.ping_count + 1):
+        for seq in range(1, count + 1):
             t0 = time.monotonic()
             state = "open"
             if tcp:
@@ -553,9 +555,9 @@ def run_ping(args, target):
                 at = f"{target}:{args.port}" if tcp else target
                 res = f"{GREEN}reply{RESET} from {MAGENTA}{at}{RESET}  time {rtt_color(rtt)}{rtt:7.1f} ms{RESET}"
             sys.stdout.write("\r\033[K" + f"{DIM}seq {seq:>3}{RESET}  {res}\n"
-                             + bar(seq, args.ping_count, w, "Pinging"))
+                             + bar(seq, count, w, "Pinging"))
             sys.stdout.flush()
-            if seq < args.ping_count:
+            if seq < count:
                 time.sleep(max(0, args.interval - (time.monotonic() - t0)))
     except KeyboardInterrupt:
         pass
@@ -688,7 +690,7 @@ def service_name(port, proto):
 
 def run_scan(args, target):
     """TCP and/or UDP port check with a colored progress bar at the bottom."""
-    protos = ["tcp", "udp"] if args.open else [p.strip() for p in (args.scan_proto or "tcp,udp").split(",") if p.strip()]
+    protos = [p.strip() for p in (args.scan_proto or "tcp,udp").split(",") if p.strip()]
     if not protos or any(p not in ("tcp", "udp") for p in protos):
         sys.exit("error: --scan-proto must be tcp, udp or tcp,udp")
     jobs = []
@@ -698,7 +700,9 @@ def run_scan(args, target):
     w = bar_width()
     print(f"{BOLD}{CYAN}Port scan{RESET} {MAGENTA}{target}{RESET}  "
           f"{YELLOW}{'+'.join(p.upper() for p in protos)}{RESET}, {len(jobs)} ports, "
-          f"timeout {SCAN_TIMEOUT}s\n")
+          f"timeout {SCAN_TIMEOUT}s"
+          + (f"  {GREEN}(open only){RESET}" if args.open_only else
+             f"  {DIM}(all states){RESET}" if args.show_closed else "") + "\n")
     print(f"{DIM}{'PORT':>11}  {'STATE':<14} {'RTT':>8}  SERVICE{RESET}")
 
     results, done = [], 0
@@ -713,7 +717,7 @@ def run_scan(args, target):
             done += 1
             results.append((proto, port, state, rtt))
             line = ""
-            if state == "open" or (not args.open and state == "open|filtered") or args.show_closed:
+            if state == "open" or (not args.open_only and state == "open|filtered") or args.show_closed:
                 rtt_txt = f"{rtt:6.1f}ms" if rtt is not None else f"{'-':>8}"
                 line = (f"{port:>7}/{proto:<3}  {STATE_COLOR[state]}{state:<14}{RESET} {rtt_txt}  "
                         f"{CYAN}{service_name(port, proto)}{RESET}\n")
@@ -737,7 +741,7 @@ def run_scan(args, target):
     opened = sorted((p, port) for p, port, st, _ in results if st == "open")
     if opened:
         print(f"  {GREEN}open:{RESET} " + ", ".join(f"{port}/{p}" for p, port in opened))
-    if not args.open and any(st == "open|filtered" for _, _, st, _ in results):
+    if not args.open_only and any(st == "open|filtered" for _, _, st, _ in results):
         print(f"  {DIM}open|filtered = no reply (UDP services often stay silent, or a firewall drops it){RESET}")
 
 
@@ -772,7 +776,7 @@ PING_HINTS = {
 def check_prereqs(needs_ping):
     """Fail early with an install hint when something this run needs is missing."""
     if not sys.platform.startswith("linux"):
-        sys.exit(f"error: ipx needs Linux (found {sys.platform}); it relies on IP_RECVERR sockets")
+        sys.exit(f"error: netdiag needs Linux (found {sys.platform}); it relies on IP_RECVERR sockets")
     if needs_ping and not shutil.which("ping"):
         ids = ""
         try:
@@ -903,17 +907,20 @@ def main():
     ap.add_argument("--live", action="store_true",
                     help="after tracing, keep probing every hop and draw live stats")
     ap.add_argument("--interval", type=float, default=1.0, help="live mode: seconds between rounds")
-    ap.add_argument("--count", type=int, default=0, help="live mode: stop after N rounds (0 = forever)")
+    ap.add_argument("--count", type=int, default=0, help="live mode: stop after N rounds (0 = forever); ping: same as -c")
     ap.add_argument("--ping", action="store_true",
                     help="ping the host instead of tracing: ICMP, or a TCP port ping when combined with --port")
-    ap.add_argument("-c", "--ping-count", type=int, default=5, help="ping: number of probes (default 5)")
+    ap.add_argument("--ping-port", type=int, default=None, metavar="PORT",
+                    help="TCP port ping: same as --ping --port PORT")
+    ap.add_argument("-c", "--ping-count", type=int, default=5, help="ping: number of probes (default 5; --count N also works)")
     ap.add_argument("--scan", nargs="?", const="top", metavar="PORTS",
                     help="port check instead of tracing: 'top' (default), or e.g. 22,80,8000-8100")
     ap.add_argument("--scan-proto", default=None, metavar="PROTO",
                     help="scan: tcp, udp or tcp,udp (default); on its own it starts a scan of the common ports")
-    ap.add_argument("--open", action="store_true",
-                    help="scan for open ports on both TCP and UDP, listing only confirmed-open ones "
-                         "(uses the common-port list unless --scan PORTS is given)")
+    ap.add_argument("--open-only", action="store_true",
+                    help="scan: list only confirmed-open ports, hiding UDP open|filtered "
+                         "(on its own it starts a scan of the common ports)")
+    ap.add_argument("--open", action="store_true", dest="open_only", help=argparse.SUPPRESS)  # old name
     ap.add_argument("--show-closed", action="store_true", help="scan: also list closed/filtered ports")
     ap.add_argument("-o", "--output", metavar="FILE",
                     help="also save the results as plain text (no colors) to FILE; the live view saves its final summary")
@@ -928,8 +935,14 @@ def main():
         return run_listen(args.bind, args.listen)
     if not args.hosts:
         ap.error("the following arguments are required: host")
+    if args.ping_port is not None:      # --ping-port N is shorthand for --ping --port N
+        if args.port is not None and args.port != args.ping_port:
+            ap.error("--ping-port and --port give different ports; use one of them")
+        args.ping, args.port = True, args.ping_port
     if args.tcp and args.port is None:
         ap.error("-T only applies to a port check: use --port N (for a port scan use --scan-proto)")
+    if args.open_only and args.show_closed:
+        ap.error("--open-only and --show-closed contradict each other; use one of them")
     if args.port is not None and not 1 <= args.port <= 65535:
         ap.error("--port must be 1-65535")
     check_protos = (["tcp", "udp"] if args.tcp == (args.proto == "udp")
@@ -937,7 +950,7 @@ def main():
     if args.proto is None:
         args.proto = "icmp"
 
-    port_only = args.port is not None or args.scan or args.open or args.scan_proto or args.show_closed
+    port_only = args.port is not None or args.scan or args.open_only or args.scan_proto or args.show_closed
     needs_ping = ((args.ping and args.port is None) or args.mtu
                   or (args.compare and (len(args.hosts) > 1 and args.proto != "udp" or "icmp" in args.protos))
                   or (not port_only and not args.compare and args.proto != "udp"))
@@ -954,7 +967,7 @@ def main():
 
     targets = [(h, resolve(h)) for h in args.hosts]
     try:
-        if (args.open or args.scan_proto or args.show_closed) and not args.scan:
+        if (args.open_only or args.scan_proto or args.show_closed) and not args.scan:
             args.scan = "top"  # scan options on their own imply a scan
         if args.ping or args.scan or args.port is not None:
             if len(targets) > 1:

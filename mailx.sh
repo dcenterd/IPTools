@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Written by Zareh Kasparian
 #
-# mailx - registrar, status, expiry, owner email, NS, MX and A records, plus the
+# mailx.sh - registrar, status, expiry, owner email, NS, MX and A records, plus the
 # company behind the DNS, mail and web servers, for one or
 # more domains, shown in one table.
 #
 # Usage:
-#   mailx example.com example.org
-#   mailx -f domains.txt
-#   mailx -v -f domains.txt > report.txt
+#   mailx.sh example.com example.org
+#   mailx.sh -f domains.txt
+#   mailx.sh -v -f domains.txt > report.txt
 #
 # Options:
 #   -f FILE     read domains from FILE (one per line, # comments allowed)
@@ -23,7 +23,7 @@
 # curl (HTTP check), curl + jq (RDAP fallback
 # and server locations; set IPINFO_TOKEN for higher ipinfo.io limits).
 
-# Started by another shell ("zsh mailx", "sh mailx")? Re-run under bash. This
+# Started by another shell ("zsh mailx.sh", "sh mailx.sh")? Re-run under bash. This
 # line is plain POSIX sh, so zsh, dash and others can all read it.
 if [ -z "${BASH_VERSION:-}" ]; then
   command -v bash >/dev/null 2>&1 && exec bash "$0" "$@"

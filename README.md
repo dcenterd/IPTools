@@ -20,12 +20,12 @@ Most scripts query public data sources ([RIPEstat](https://stat.ripe.net), the R
 | `cve_checker.py` | Latest published CVEs from NVD and CIRCL, ranked by real-world risk: CISA KEV (exploited now) first, then EPSS exploitation probability, then CVSS score. Filter by days, keyword, severity or score; table or JSON output. |
 | `netdiag.py` | All-in-one network diagnostics (Linux, no root needed): traceroute over ICMP or UDP, with per-hop ASN/org/country (`--asn`), path MTU discovery (`--mtu`), protocol/host comparison (`--compare`), live per-hop stats with sparklines (`--live`), ping with stats (`--ping`, or a TCP port ping with `--ping-port N` when ICMP is blocked), an nc-style TCP/UDP port check (`--port N`), an `nc -l` style TCP listener (`-l PORT`) and port scan (`--scan`; `--open-only` to list only confirmed-open ports). Uses only the standard library. |
 | `pcap_analyzer.py` | Packet-capture debugger (`.pcap`, `.pcapng`, `.gz`; standard library only). Text dashboard or `--html` report with charts, a conversation map and clickable per-host cards (clickable traffic-over-time bars with per-window details, KPI cards and donut slices that jump to their sections, networks table with linked IPs, back-to-top button); `--json`. Covers layers 1-7 plus: **expert findings with packet numbers and ready-to-paste Wireshark filters**; per-flow TCP health (handshake/RTT, retransmissions, dup-ACKs, zero-window, resets) with ladder diagrams, throughput and sequence graphs; latency tables (TCP handshake, DNS, TLS, HTTP); path/MTU checks (MSS, ICMP fragmentation-needed, PMTU black holes); L2 discovery (LLDP/CDP neighbours, STP changes, DHCP problems, ARP sweeps/storms, duplicate IPs, broadcast storms); TLS certificates (expiry, self-signed, weak key/signature, name mismatch), JA3 fingerprints and beaconing detection; `--whois` for ASN/org/country. Filters (`--host --port --proto --flow --from --to`) narrow the analysis and `--extract` writes the selection to a new pcap. |
-| `mailx` | Domain report (bash) for one or many domains, in one table: registrar, domain status, registration and expiry dates (with age and days left), owner e-mail (or "redacted" when hidden), which WHOIS/RDAP servers answered, and the DNS, mail and web servers grouped by the company that runs them (ASN) and their location (country, city). Also the HTTP status with the full redirect chain for the domain and `www`, and the SSL certificate's issuer, expiry, trust and whether it covers `www`. Picks a wide table when it fits the terminal, otherwise an 80-column Field/Value layout (`-w` / `-v` to force one). Shows a progress bar with ETA while it works, and on start checks for the tools it needs and offers to install any that are missing. |
+| `mailx.sh` | Domain report (bash) for one or many domains, in one table: registrar, domain status, registration and expiry dates (with age and days left), owner e-mail (or "redacted" when hidden), which WHOIS/RDAP servers answered, and the DNS, mail and web servers grouped by the company that runs them (ASN) and their location (country, city). Also the HTTP status with the full redirect chain for the domain and `www`, and the SSL certificate's issuer, expiry, trust and whether it covers `www`. Picks a wide table when it fits the terminal, otherwise an 80-column Field/Value layout (`-w` / `-v` to force one). Shows a progress bar with ETA while it works, and on start checks for the tools it needs and offers to install any that are missing. |
 
 ## Requirements
 
 - Python 3.8+
-- `mailx` (bash 4+): `dig`, `whois`, `awk`, `timeout`; optional `curl` + `jq` (HTTP check, RDAP fallback, server locations), `openssl` (SSL check) and `iso-codes` (full country names). Missing tools are detected on start: on a terminal it asks to install them with your package manager (apt, dnf/yum, zypper, apk, pacman or brew); without a terminal (cron) it only prints the install command. Manual install on Debian/Ubuntu: `apt install dnsutils whois curl jq openssl iso-codes`
+- `mailx.sh` (bash 4+): `dig`, `whois`, `awk`, `timeout`; optional `curl` + `jq` (HTTP check, RDAP fallback, server locations), `openssl` (SSL check) and `iso-codes` (full country names). Missing tools are detected on start: on a terminal it asks to install them with your package manager (apt, dnf/yum, zypper, apk, pacman or brew); without a terminal (cron) it only prints the install command. Manual install on Debian/Ubuntu: `apt install dnsutils whois curl jq openssl iso-codes`
 - `requests` (all scripts except `ripe_ip_checker.py`, `ssl_checker.py`, `cve_checker.py` and `pcap_analyzer.py`, which use only the standard library)
 
 ```sh
@@ -93,12 +93,12 @@ SSL_WEBHOOKS=<url> ./ssl_checker.py -f sites.txt --check-revocation --every 6h  
 
 # domain report: registrar, status, dates, owner, WHOIS source, DNS/mail/web servers
 #   with provider and location, HTTP redirects, SSL certificate
-./mailx example.com example.org
-./mailx -f domains.txt                     # one domain per line, # comments allowed
-./mailx -v -f domains.txt > report.txt     # narrow layout, saved to a file
-./mailx -w example.com                     # wide layout (one row per domain)
-./mailx -r 1.1.1.1 -t 5 example.com        # ask a specific resolver, 5 s timeout per lookup
-IPINFO_TOKEN=<token> ./mailx -f domains.txt   # higher ipinfo.io limits for server locations
+./mailx.sh example.com example.org
+./mailx.sh -f domains.txt                  # one domain per line, # comments allowed
+./mailx.sh -v -f domains.txt > report.txt  # narrow layout, saved to a file
+./mailx.sh -w example.com                  # wide layout (one row per domain)
+./mailx.sh -r 1.1.1.1 -t 5 example.com     # ask a specific resolver, 5 s timeout per lookup
+IPINFO_TOKEN=<token> ./mailx.sh -f domains.txt   # higher ipinfo.io limits for server locations
 
 # traceroute / ping / MTU / port check+scan (Linux, no root)
 # prerequisites: Linux, python3 >= 3.8 (standard library only) and the system `ping` (iputils;

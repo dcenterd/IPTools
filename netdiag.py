@@ -13,13 +13,17 @@ Extras:
   --ping     ICMP ping with stats, instead of tracing; with --port N a TCP port ping
   --ping-port N  TCP port ping (shorthand for --ping --port N)
   --port N   nc-style check of one TCP and/or UDP port (-T / -U pick one), instead of tracing
-  --scan     TCP/UDP port scan (many ports), instead of tracing
+  --scan     TCP/UDP port scan of one or more hosts or subnets, instead of tracing;
+             ports by number, range, service name or group (web, mail, db, remote, file, all)
+  --banner   with --scan: identify open TCP ports (greeting, HTTP server, TLS version)
+  --json     with --scan: print the results as JSON
   -l PORT    listen on a TCP port like `nc -l` (no host needed; stdin <-> connection)
   --open-only  with --scan: list only confirmed-open ports (hide UDP open|filtered)
 
 Usage: netdiag.py <host> [host ...] [-P icmp|udp | -U]  |  --port N [-T] [-U]
                      [--asn] [--mtu] [--compare [--protos icmp,udp]] [--live]
-                     [--ping [-c N] [--port N] | --ping-port N] [--scan [PORTS] [--scan-proto tcp,udp] [--open-only | --show-closed]]
+                     [--ping [-c N] [--port N] | --ping-port N] [--scan [PORTS] [--scan-proto tcp,udp] [--open-only | --show-closed]
+                      [--banner] [--json] [--threads N]]
        netdiag.py -l PORT [--bind ADDR]
 """
 import sys
@@ -32,12 +36,14 @@ import argparse
 import atexit
 import errno
 import ipaddress
+import json
 import math
 import os
 import re
 import select
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import threading
@@ -54,8 +60,10 @@ BLUE, MAGENTA, CYAN = "\033[34m", "\033[35m", "\033[36m"
 IP_RECVERR = 11
 SO_EE_ORIGIN_ICMP = 2
 UDP_BASE_PORT = 33434
-SCAN_TIMEOUT = 1.0   # seconds per port
-SCAN_THREADS = 100   # concurrent port probes
+SCAN_THREADS = 100       # concurrent port probes (default)
+SCAN_RETRIES = 3         # extra passes over TCP ports that stayed silent
+SCAN_MAX_HOSTS = 1024    # largest subnet --scan accepts
+SCAN_MAX_JOBS = 300_000  # most probes in one scan
 
 FROM_RE = re.compile(r"[Ff]rom\s+(\d+\.\d+\.\d+\.\d+)")
 MTU_RE = re.compile(r"mtu\s*=\s*(\d+)")
@@ -187,7 +195,18 @@ def hop_info(ip, args):
     return out
 
 
+def disable_colors():
+    global RESET, BOLD, DIM, RED, GREEN, YELLOW, BLUE, MAGENTA, CYAN
+    RESET = BOLD = DIM = RED = GREEN = YELLOW = BLUE = MAGENTA = CYAN = ""
+    STATE_COLOR.update(dict.fromkeys(STATE_COLOR, ""))
+
+
+show_bars = True    # off when stdout is not a terminal
+
+
 def bar(done, total, width, label):
+    if not show_bars:
+        return ""
     frac = min(1.0, done / total) if total else 0
     filled = int(width * frac)
     color = RED if frac < 0.34 else YELLOW if frac < 0.67 else GREEN
@@ -304,19 +323,24 @@ def run_compare(args, targets):
 
     cw = 24
     print(f"{DIM}{'HOP':>3}   " + "".join(f"{j[0][:cw - 2]:<{cw}}" for j in jobs) + RESET)
-    first_diff = None
+    first_diff, compared, unknown = None, 0, 0   # compared = hops where every job got an answer
     for i in range(max(len(r[0]) for r in results)):
-        cells, ips = [], set()
+        cells, ips, answered = [], set(), 0
         for hops, _reached in results:
             if i < len(hops):
                 ip, avg = hops[i]["ip"], hops[i]["avg"]
                 if ip:
                     ips.add(ip)
+                    answered += 1
                     cells.append(f"{MAGENTA}{ip:<15}{RESET}{rtt_color(avg)}{avg:7.1f}{RESET} ")
                 else:
                     cells.append(f"{RED}{'*':<15}{'':7}{RESET} ")
             else:
                 cells.append(f"{DIM}{'-':<15}{'':7}{RESET} ")
+        if answered == len(results):
+            compared += 1
+        else:
+            unknown += 1
         differs = len(ips) > 1
         if differs and first_diff is None:
             first_diff = i + 1
@@ -334,6 +358,11 @@ def run_compare(args, targets):
     if len(targets) == 1:
         if first_diff:
             print(f"\n{YELLOW}Paths first diverge at hop {first_diff}.{RESET}")
+        elif not compared:
+            print(f"\n{YELLOW}Not enough data to compare the paths: no hop answered every protocol.{RESET}")
+        elif unknown:
+            print(f"\n{YELLOW}No difference at the {compared} hop(s) where every protocol got an answer; "
+                  f"{unknown} hop(s) could not be compared.{RESET}")
         else:
             print(f"\n{GREEN}All protocols took the same path.{RESET}")
 
@@ -346,16 +375,25 @@ def discover_mtu(args, target, hop_ips):
     w = bar_width()
     bottleneck = None
 
-    def try_size(payload):
+    def try_size(payload, tries=3):
+        """-> (ok, mtu hint, reporting router). Silence may just be loss, so only that is retried."""
+        for _ in range(tries):
+            ok, hint, frm, too_big = ping_size(payload)
+            if ok or too_big:
+                break
+        return ok, hint, frm
+
+    def ping_size(payload):
         try:
             p = subprocess.run(
                 ["ping", "-n", "-c", "1", "-M", "do", "-s", str(payload), "-W", str(args.timeout), target],
                 capture_output=True, text=True, timeout=args.timeout + 3)
         except (subprocess.TimeoutExpired, FileNotFoundError):
-            return False, None, None
+            return False, None, None, False
         out = p.stdout + p.stderr
         m, f = MTU_RE.search(out), FROM_RE.search(out)
-        return p.returncode == 0, int(m.group(1)) if m else None, f.group(1) if f else None
+        too_big = bool(m) or "too long" in out.lower() or "frag needed" in out.lower()
+        return p.returncode == 0, int(m.group(1)) if m else None, f.group(1) if f else None, too_big
 
     print(f"\n{BOLD}{CYAN}Path MTU discovery{RESET} to {MAGENTA}{target}{RESET}")
     if not try_size(16)[0]:
@@ -531,7 +569,7 @@ def run_ping(args, target):
     w = bar_width()
     print(f"{BOLD}{CYAN}Ping{RESET} {MAGENTA}{target}{RESET} via {YELLOW}{kind}{RESET}, "
           f"{count} probes\n")
-    rtts, sent, refused = [], 0, 0
+    rtts, sent, refused, unreachable = [], 0, 0, 0
     sys.stdout.write(bar(0, count, w, "Pinging"))
     try:
         for seq in range(1, count + 1):
@@ -545,8 +583,9 @@ def run_ping(args, target):
                 rtt = ping_icmp(target, args.timeout)
             sent += 1
             rtts.append(rtt)
+            unreachable += state == "unreachable"
             if rtt is None:
-                res = f"{RED}timeout{RESET}"
+                res = f"{RED}{'unreachable (no route?)' if state == 'unreachable' else 'timeout'}{RESET}"
             elif state == "closed":     # RST: the host answered, the port is closed
                 refused += 1
                 res = (f"{YELLOW}port closed (RST){RESET} from {MAGENTA}{target}:{args.port}{RESET}  "
@@ -585,6 +624,9 @@ def run_ping(args, target):
                   f"{n_open}/{sent} probes were answered")
         elif refused:
             print(f"\n{YELLOW}{BOLD}! Host is up, port closed:{RESET} {MAGENTA}{at}{RESET} refused the connection")
+        elif sent and unreachable == sent:
+            print(f"\n{RED}{BOLD}\u2718 Port ping FAILED:{RESET} cannot reach {MAGENTA}{at}{RESET} "
+                  f"from this machine (no route?)")
         else:
             print(f"\n{RED}{BOLD}\u2718 Port ping FAILED:{RESET} no answer from {MAGENTA}{at}{RESET} "
                   f"(filtered, host down or wrong port)")
@@ -596,36 +638,151 @@ def run_ping(args, target):
 TOP_TCP = [21, 22, 23, 25, 53, 80, 110, 111, 135, 139, 143, 443, 445, 993, 995,
            1723, 3306, 3389, 5432, 5900, 8080, 8443]
 TOP_UDP = [53, 67, 68, 69, 123, 137, 138, 161, 162, 500, 514, 1900, 4500, 5353]
+PORT_GROUPS = {     # names accepted by --scan
+    "top": {"tcp": TOP_TCP, "udp": TOP_UDP},
+    "web": {"tcp": [80, 81, 443, 3000, 5000, 8000, 8008, 8080, 8081, 8443, 8888, 9443], "udp": [443]},
+    "mail": {"tcp": [25, 110, 143, 465, 587, 993, 995, 2525, 4190]},
+    "db": {"tcp": [1433, 1521, 3306, 5432, 5984, 6379, 7000, 8086, 9042, 9200, 11211, 27017], "udp": [1434]},
+    "remote": {"tcp": [22, 23, 2222, 3389, 5900, 5901, 5985, 5986, 8291, 8728], "udp": [3389]},
+    "file": {"tcp": [20, 21, 111, 139, 445, 548, 873, 990, 2049], "udp": [69, 111, 137, 138, 2049]},
+    "all": {"tcp": range(1, 65536), "udp": TOP_UDP},    # every UDP port would take far too long
+}
+# --banner: how to talk to an open port
+TLS_PORTS = {443, 465, 636, 853, 990, 993, 995, 5986, 8443, 9443}
+HTTP_PORTS = {80, 81, 443, 3000, 5000, 5985, 5986, 8000, 8008, 8080, 8081, 8443, 8888, 9200, 9443}
+NO_HTTP_PORTS = set(range(9100, 9108))      # raw printer ports would print the request
 UDP_PAYLOADS = {
     53: struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0) + b"\x00\x00\x01\x00\x01",  # DNS query for "."
     123: b"\x1b" + 47 * b"\x00",                                                       # NTP client request
 }
 
 
-def parse_ports(spec):
+def port_name_spec(name):
+    """Ports for a group ('web') or service name ('ssh') as {proto: [ports]}, or None if unknown."""
+    if name in PORT_GROUPS:
+        return PORT_GROUPS[name]
+    found = {}
+    for proto in ("tcp", "udp"):
+        try:
+            found[proto] = [socket.getservbyname(name, proto)]
+        except OSError:
+            pass
+    return found or None
+
+
+def is_port_spec(spec):
+    """True if every comma-separated part of spec is a port, a range, a group or a service name."""
+    parts = [p.strip().lower() for p in spec.split(",") if p.strip()]
+    return all(re.fullmatch(r"\d+(-\d*)?", p) or port_name_spec(p) for p in parts)
+
+
+def parse_ports(spec, proto):
     ports = set()
     for part in spec.split(","):
-        part = part.strip()
+        part = part.strip().lower()
         if not part:
+            continue
+        named = None if part[0].isdigit() else port_name_spec(part)
+        if named:
+            ports.update(named.get(proto, ()))
             continue
         lo, _, hi = part.partition("-")
         try:
             a, b = int(lo), int(hi or lo)
         except ValueError:
-            sys.exit(f"error: bad port spec '{part}'")
+            sys.exit(f"error: bad port spec '{part}' (use ports, ranges, service names or a group: "
+                     f"{', '.join(PORT_GROUPS)})")
         if not (1 <= a <= b <= 65535):
             sys.exit(f"error: port out of range: '{part}'")
         ports.update(range(a, b + 1))
     return sorted(ports)
 
 
+def expand_hosts(hosts):
+    """[(label, ip)...] for scan targets; a.b.c.d/nn becomes every host address in the subnet."""
+    targets = {}
+    for h in hosts:
+        if "/" not in h:
+            targets.setdefault(resolve(h), h)
+            continue
+        try:
+            net = ipaddress.IPv4Network(h, strict=False)
+        except ValueError as e:
+            sys.exit(f"error: bad subnet {h}: {e}")
+        if net.num_addresses > SCAN_MAX_HOSTS:
+            sys.exit(f"error: {h} has {net.num_addresses} addresses; the limit is {SCAN_MAX_HOSTS} per subnet")
+        for ip in map(str, list(net.hosts()) or [net.network_address]):
+            targets.setdefault(ip, ip)
+    return [(label, ip) for ip, label in targets.items()]
+
+
+def clean_banner(data):
+    """One short printable line. The remote host controls this text, so no control bytes may survive."""
+    text = data.decode("ascii", errors="ignore")
+    mysql = re.match(rb"...\x00\n([^\x00]+)\x00", data, re.S)    # binary greeting: length, 0, protocol 10, version
+    if mysql:
+        text = "MySQL " + mysql.group(1).decode("ascii", errors="ignore")
+    if text.startswith("HTTP/"):
+        lines = text.split("\r\n\r\n", 1)[0].splitlines()
+        server = next((l.split(":", 1)[1].strip() for l in lines[1:] if l.lower().startswith("server:")), "")
+        text = lines[0] + (f" | {server}" if server else "")
+    else:
+        text = next((l for l in text.splitlines() if l.strip()), "")
+    return " ".join("".join(c if " " <= c <= "~" else " " for c in text).split())[:80]
+
+
+def grab_banner(host, ip, port, timeout):
+    """What an open TCP port says about itself: its greeting, or the reply to an HTTP HEAD request."""
+    head = f"HEAD / HTTP/1.0\r\nHost: {host}\r\nUser-Agent: netdiag\r\n\r\n".encode()
+    prefix, data, sock = "", b"", None
+
+    def read():
+        """Read up to 4 KB, until the headers end, the peer closes or `timeout` has passed."""
+        buf, deadline = b"", time.monotonic() + timeout
+        while len(buf) < 4096 and (left := deadline - time.monotonic()) > 0:
+            sock.settimeout(left)
+            try:
+                chunk = sock.recv(4096)
+            except OSError:
+                break
+            buf += chunk
+            if not chunk or b"\r\n\r\n" in buf or (buf.endswith(b"\n") and not buf.startswith(b"HTTP/")):
+                break
+        return buf
+
+    try:
+        sock = socket.create_connection((ip, port), timeout=timeout)
+        if port in TLS_PORTS:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE   # identify only, nothing is trusted
+            sock = ctx.wrap_socket(sock, server_hostname=host)
+            prefix = sock.version() or "TLS"
+        if port not in HTTP_PORTS:
+            data = read()
+        if not data and port not in NO_HTTP_PORTS:
+            sock.settimeout(timeout)
+            sock.sendall(head)
+            data = read()
+    except (OSError, ValueError):    # ssl.SSLError is an OSError
+        pass
+    finally:
+        if sock:
+            sock.close()
+    return " | ".join(x for x in (prefix, clean_banner(data)) if x)
+
+
 def scan_tcp(target, port, timeout):
-    """-> (state, rtt_ms). open = handshake completed, closed = RST, filtered = no answer."""
+    """-> (state, rtt_ms). open = handshake completed, closed = RST, filtered = no answer,
+    unreachable = this machine could not even send (e.g. no route)."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         sock.setblocking(False)
         start = time.monotonic()
-        sock.connect_ex((target, port))
+        rc = sock.connect_ex((target, port))
+        if rc == errno.ECONNREFUSED:
+            return "closed", (time.monotonic() - start) * 1000
+        if rc not in (0, errno.EINPROGRESS):    # failed at once (e.g. no route): SO_ERROR would read 0
+            return "unreachable", None
         poller = select.poll()
         poller.register(sock, select.POLLOUT | select.POLLERR)
         if not poller.poll(timeout * 1000):
@@ -633,7 +790,9 @@ def scan_tcp(target, port, timeout):
         rtt = (time.monotonic() - start) * 1000
         err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
         if err == 0:
-            return "open", rtt
+            # scanning this machine, the kernel can pick the target port as our own source port, and the
+            # socket then connects to itself: nothing is listening there
+            return ("closed" if sock.getsockname() == sock.getpeername() else "open"), rtt
         return ("closed", rtt) if err == errno.ECONNREFUSED else ("filtered", rtt)
     except OSError:
         return "filtered", None
@@ -678,7 +837,8 @@ def scan_udp(target, port, timeout, tries=2):
         sock.close()
 
 
-STATE_COLOR = {"open": GREEN, "closed": RED, "filtered": YELLOW, "open|filtered": YELLOW}
+STATE_COLOR = {"open": GREEN, "closed": RED, "filtered": YELLOW, "open|filtered": YELLOW,
+               "unreachable": RED}
 
 
 def service_name(port, proto):
@@ -688,61 +848,145 @@ def service_name(port, proto):
         return ""
 
 
-def run_scan(args, target):
-    """TCP and/or UDP port check with a colored progress bar at the bottom."""
-    protos = [p.strip() for p in (args.scan_proto or "tcp,udp").split(",") if p.strip()]
+def run_scan(args, targets):
+    """TCP and/or UDP port scan of one or more (label, ip) targets; progress bar at the bottom."""
+    protos = list(dict.fromkeys(p.strip() for p in (args.scan_proto or "tcp,udp").split(",") if p.strip()))
     if not protos or any(p not in ("tcp", "udp") for p in protos):
         sys.exit("error: --scan-proto must be tcp, udp or tcp,udp")
-    jobs = []
-    for proto in protos:
-        ports = (TOP_TCP if proto == "tcp" else TOP_UDP) if args.scan == "top" else parse_ports(args.scan)
-        jobs += [(proto, port) for port in ports]
+    ports = {proto: parse_ports(args.scan, proto) for proto in protos}
+    protos = [p for p in protos if ports[p]]
+    if not protos:
+        sys.exit(f"error: no {args.scan_proto or 'tcp,udp'} ports in '{args.scan}'")
+    n_jobs = sum(len(ports[p]) for p in protos) * len(targets)
+    if n_jobs > SCAN_MAX_JOBS:
+        sys.exit(f"error: that is {n_jobs} probes; the limit is {SCAN_MAX_JOBS}, use fewer hosts or ports")
+    # hosts vary fastest, so the load is spread over a subnet instead of hitting one host at a time
+    jobs = [(proto, port, host, ip) for proto in protos for port in ports[proto] for host, ip in targets]
+    multi = len(targets) > 1
+    say = (lambda *a: None) if args.json else print
     w = bar_width()
-    print(f"{BOLD}{CYAN}Port scan{RESET} {MAGENTA}{target}{RESET}  "
-          f"{YELLOW}{'+'.join(p.upper() for p in protos)}{RESET}, {len(jobs)} ports, "
-          f"timeout {SCAN_TIMEOUT}s"
-          + (f"  {GREEN}(open only){RESET}" if args.open_only else
-             f"  {DIM}(all states){RESET}" if args.show_closed else "") + "\n")
-    print(f"{DIM}{'PORT':>11}  {'STATE':<14} {'RTT':>8}  SERVICE{RESET}")
+    title = f"{len(targets)} hosts" if multi else targets[0][1]
+    say(f"{BOLD}{CYAN}Port scan{RESET} {MAGENTA}{title}{RESET}  "
+        f"{YELLOW}{'+'.join(p.upper() for p in protos)}{RESET}, {n_jobs} {'probes' if multi else 'ports'}, "
+        f"timeout {args.timeout}s"
+        + (f"  {GREEN}(open only){RESET}" if args.open_only else
+           f"  {DIM}(all states){RESET}" if args.show_closed else "") + "\n")
+    say(f"{DIM}{'HOST':<17}" * multi + f"{DIM}{'PORT':>11}  {'STATE':<14} {'RTT':>8}  SERVICE"
+        + "         BANNER" * args.banner + RESET)
 
-    results, done = [], 0
-    sys.stdout.write(bar(0, len(jobs), w, "Scanning"))
-    pool = ThreadPoolExecutor(max_workers=max(1, min(SCAN_THREADS, len(jobs))))
-    try:
-        futs = {pool.submit((scan_tcp if proto == "tcp" else scan_udp), target, port,
-                            SCAN_TIMEOUT): (proto, port) for proto, port in jobs}
-        for f in as_completed(futs):
-            proto, port = futs[f]
-            state, rtt = f.result()
-            done += 1
-            results.append((proto, port, state, rtt))
-            line = ""
-            if state == "open" or (not args.open_only and state == "open|filtered") or args.show_closed:
-                rtt_txt = f"{rtt:6.1f}ms" if rtt is not None else f"{'-':>8}"
-                line = (f"{port:>7}/{proto:<3}  {STATE_COLOR[state]}{state:<14}{RESET} {rtt_txt}  "
-                        f"{CYAN}{service_name(port, proto)}{RESET}\n")
-            sys.stdout.write("\r\033[K" + line + bar(done, len(jobs), w, "Scanning"))
+    def listed(state):
+        return state == "open" or args.show_closed or (state == "open|filtered" and not args.open_only)
+
+    def work(proto, port, host, ip):
+        state, rtt = (scan_tcp if proto == "tcp" else scan_udp)(ip, port, args.timeout)
+        banner = grab_banner(host, ip, port, max(args.timeout, 2)) if (
+            args.banner and proto == "tcp" and state == "open") else ""
+        return state, rtt, banner
+
+    def progress(text):
+        if not args.json:
+            sys.stdout.write("\r\033[K" + text)
             sys.stdout.flush()
-    except KeyboardInterrupt:
-        pool.shutdown(wait=False, cancel_futures=True)
-        sys.stdout.write("\r\033[K" + f"{YELLOW}Interrupted.{RESET}\n")
-    else:
-        pool.shutdown()
-        sys.stdout.write("\r\033[K" + bar(len(jobs), len(jobs), w, "Done    ") + "\n")
 
-    print(f"\n{BOLD}Summary{RESET}")
-    for proto in protos:
+    def show(job, outcome):
+        """Result line for the terminal, or '' when this state is not listed."""
+        (proto, port, _host, ip), (state, rtt, banner) = job, outcome
+        if not listed(state):
+            return ""
+        rtt_txt = f"{rtt:6.1f}ms" if rtt is not None else f"{'-':>8}"
+        return ((f"{MAGENTA}{ip:<17}{RESET}" if multi else "")
+                + f"{port:>7}/{proto:<3}  {STATE_COLOR[state]}{state:<14}{RESET} {rtt_txt}  "
+                + f"{CYAN}{service_name(port, proto):<15}{RESET} {banner}".rstrip() + "\n")
+
+    def silent(job):
+        return job[0] == "tcp" and found[job][0] == "filtered"
+
+    def scan_pass(todo, threads, label):
+        """Probe every job in todo. Silent TCP ports are not printed yet: a later pass may get an answer."""
+        progress(bar(0, len(todo), w, label))
+        pool = ThreadPoolExecutor(max_workers=min(threads, len(todo)))
+        try:
+            futs = {pool.submit(work, *job): job for job in todo}
+            for done, f in enumerate(as_completed(futs), 1):
+                job = futs[f]
+                found[job] = f.result()
+                progress(("" if silent(job) else show(job, found[job])) + bar(done, len(todo), w, label))
+        except KeyboardInterrupt:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        pool.shutdown()
+
+    # A host (or a firewall on the way) that limits its replies makes ports look filtered when probes come
+    # too fast. So silent ports are tried again, with fewer probes at once, until a pass finds nothing new.
+    found, interrupted, recovered, limited, t0 = {}, False, 0, False, time.monotonic()
+    try:
+        scan_pass(jobs, args.threads, "Scanning")
+        alive = {job[3] for job in jobs if found[job][0] in ("open", "closed")}
+        threads = args.threads
+        for _ in range(SCAN_RETRIES):
+            todo = [job for job in jobs if silent(job) and (not multi or job[3] in alive)]
+            if not todo:
+                break
+            threads = max(1, threads // 2)
+            scan_pass(todo, threads, "Retrying")
+            gained = sum(not silent(job) for job in todo)
+            recovered += gained
+            limited = gained > 0 and gained < len(todo)
+            if not gained:
+                break
+    except KeyboardInterrupt:
+        interrupted = True
+    progress("".join(show(job, found[job]) for job in jobs if job in found and silent(job)))
+    progress(f"{YELLOW}Interrupted.{RESET}\n" if interrupted else bar(n_jobs, n_jobs, w, "Done    ") + "\n")
+    results = [(ip, proto, port, *found[(proto, port, host, ip)])
+               for proto, port, host, ip in jobs if (proto, port, host, ip) in found]
+    elapsed = time.monotonic() - t0
+    results.sort(key=lambda r: (int(ipaddress.ip_address(r[0])), r[1], r[2]))
+    rc = 130 if interrupted else 0
+
+    by_host = {ip: [] for _, ip in targets}
+    for r in results:
+        by_host[r[0]].append(r)
+
+    def count(rows, proto):
         counts = {}
-        for p, _port, st, _ in results:
-            if p == proto:
-                counts[st] = counts.get(st, 0) + 1
-        parts = ", ".join(f"{STATE_COLOR[k]}{v} {k}{RESET}" for k, v in sorted(counts.items()))
+        for r in rows:
+            if r[1] == proto:
+                counts[r[3]] = counts.get(r[3], 0) + 1
+        return dict(sorted(counts.items()))
+
+    if args.json:
+        print(json.dumps({
+            "protocols": protos, "timeout_s": args.timeout, "elapsed_s": round(elapsed, 2),
+            "interrupted": interrupted, "answered_on_retry": recovered,
+            "hosts": [{
+                "host": host, "ip": ip, "counts": {p: count(by_host[ip], p) for p in protos},
+                "ports": [{"port": port, "proto": proto, "state": state,
+                           "rtt_ms": None if rtt is None else round(rtt, 2),
+                           "service": service_name(port, proto) or None, "banner": banner or None}
+                          for _, proto, port, state, rtt, banner in by_host[ip] if listed(state)],
+            } for host, ip in targets]}, indent=2))
+        return rc
+
+    print(f"\n{BOLD}Summary{RESET}  {DIM}{len(results)} probe{'s' * (len(results) != 1)} in {elapsed:.1f}s{RESET}")
+    for proto in protos:
+        parts = ", ".join(f"{STATE_COLOR[k]}{v} {k}{RESET}" for k, v in count(results, proto).items())
         print(f"  {BOLD}{proto.upper():<4}{RESET} {parts or 'no results'}")
-    opened = sorted((p, port) for p, port, st, _ in results if st == "open")
-    if opened:
-        print(f"  {GREEN}open:{RESET} " + ", ".join(f"{port}/{p}" for p, port in opened))
-    if not args.open_only and any(st == "open|filtered" for _, _, st, _ in results):
+    if multi:
+        up = sum(any(r[3] in ("open", "closed") for r in rows) for rows in by_host.values())
+        print(f"  {up} of {len(targets)} hosts answered")
+    for host, ip in targets:
+        opened = ", ".join(f"{r[2]}/{r[1]}" for r in by_host[ip] if r[3] == "open")
+        if opened:
+            name = f"  {DIM}({host}){RESET}" if multi and host != ip else ""
+            print("  " + (f"{MAGENTA}{ip:<16}{RESET} " if multi else "") + f"{GREEN}open:{RESET} {opened}{name}")
+    if recovered:
+        print(f"  {DIM}{recovered} port(s) answered only when retried: probes are being dropped or limited{RESET}")
+    if limited:
+        print(f"  {YELLOW}Some open ports may still be missing; scan again with --threads {max(1, args.threads // 4)}{RESET}")
+    if not args.open_only and any(r[3] == "open|filtered" for r in results):
         print(f"  {DIM}open|filtered = no reply (UDP services often stay silent, or a firewall drops it){RESET}")
+    return rc
 
 
 def run_check(args, target, protos):
@@ -801,37 +1045,65 @@ def resolve(host):
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
+class PlainWriter:
+    """Write plain text to `f`: no escape codes, and a line redrawn with \\r keeps only its last version."""
+
+    def __init__(self, f):
+        self.f, self.line, self.paused = f, "", False
+
+    def write(self, text):
+        if not self.paused:
+            for ch in ANSI_RE.sub("", text):
+                if ch == "\n":
+                    self.f.write(self.line + "\n")
+                    self.line = ""
+                elif ch == "\r":
+                    self.line = ""      # a redrawn line (progress bar) replaces the previous one
+                else:
+                    self.line += ch
+        return len(text)
+
+    def flush(self):
+        if not self.f.closed:
+            self.f.flush()
+
+    def finish(self):
+        """Write out a last line that had no newline."""
+        if self.line.strip() and not self.f.closed:
+            self.f.write(self.line + "\n")
+        self.line = ""
+
+    def __getattr__(self, name):
+        return getattr(self.f, name)
+
+
 class Tee:
     """stdout wrapper that also writes a plain-text copy (no colors, no progress bars) to a file."""
 
     def __init__(self, out, path):
-        self.out, self.f, self.line, self.paused = out, open(path, "w", encoding="utf-8"), "", False
+        self.out, self.copy = out, PlainWriter(open(path, "w", encoding="utf-8"))
+
+    @property
+    def paused(self):
+        return self.copy.paused
+
+    @paused.setter
+    def paused(self, value):
+        self.copy.paused = value
+        if isinstance(self.out, PlainWriter):
+            self.out.paused = value
 
     def write(self, text):
         self.out.write(text)
-        if self.paused:
-            return len(text)
-        for ch in ANSI_RE.sub("", text):
-            if ch == "\n":
-                self.f.write(self.line + "\n")
-                self.line = ""
-            elif ch == "\r":
-                self.line = ""      # a redrawn line (progress bar) replaces the previous one
-            else:
-                self.line += ch
-        return len(text)
+        return self.copy.write(text)
 
     def flush(self):
         self.out.flush()
-        if not self.f.closed:
-            self.f.flush()
+        self.copy.flush()
 
     def close(self):
-        if self.f.closed:
-            return
-        if self.line.strip():
-            self.f.write(self.line + "\n")
-        self.f.close()
+        self.copy.finish()
+        self.copy.f.close()
 
     def __getattr__(self, name):
         return getattr(self.out, name)
@@ -885,12 +1157,23 @@ def run_listen(bind, port):
     return 0
 
 
+def int_range(lo, hi=None):
+    """argparse type: an integer >= lo (and <= hi)."""
+    def parse(text):
+        n = int(text)
+        if n < lo or (hi is not None and n > hi):
+            raise argparse.ArgumentTypeError(f"must be {lo}-{hi}" if hi is not None else f"must be at least {lo}")
+        return n
+    parse.__name__ = "int"      # argparse names the type in "invalid int value"
+    return parse
+
+
 def main():
     ap = argparse.ArgumentParser(description="Network diagnostics: traceroute (ICMP/UDP) with per-hop ASN, ping, path MTU, protocol comparison, live hop stats TCP/UDP port check/scan. Linux, no root.")
     ap.add_argument("hosts", nargs="*", metavar="host")
-    ap.add_argument("-m", "--max-hops", type=int, default=30)
-    ap.add_argument("-q", "--probes", type=int, default=3)
-    ap.add_argument("-w", "--timeout", type=int, default=1, help="per-probe timeout (s)")
+    ap.add_argument("-m", "--max-hops", type=int_range(1, 255), default=30)
+    ap.add_argument("-q", "--probes", type=int_range(1), default=3)
+    ap.add_argument("-w", "--timeout", type=int_range(1), default=1, help="per-probe timeout (s)")
     ap.add_argument("-P", "--proto", choices=["icmp", "udp"], default=None,
                     help="trace probe type (default: icmp)")
     ap.add_argument("-U", "--udp", action="store_const", const="udp", dest="proto",
@@ -907,14 +1190,22 @@ def main():
     ap.add_argument("--live", action="store_true",
                     help="after tracing, keep probing every hop and draw live stats")
     ap.add_argument("--interval", type=float, default=1.0, help="live mode: seconds between rounds")
-    ap.add_argument("--count", type=int, default=0, help="live mode: stop after N rounds (0 = forever); ping: same as -c")
+    ap.add_argument("--count", type=int_range(0), default=0, help="live mode: stop after N rounds (0 = forever); ping: same as -c")
     ap.add_argument("--ping", action="store_true",
                     help="ping the host instead of tracing: ICMP, or a TCP port ping when combined with --port")
     ap.add_argument("--ping-port", type=int, default=None, metavar="PORT",
                     help="TCP port ping: same as --ping --port PORT")
-    ap.add_argument("-c", "--ping-count", type=int, default=5, help="ping: number of probes (default 5; --count N also works)")
+    ap.add_argument("-c", "--ping-count", type=int_range(1), default=5, help="ping: number of probes (default 5; --count N also works)")
     ap.add_argument("--scan", nargs="?", const="top", metavar="PORTS",
-                    help="port check instead of tracing: 'top' (default), or e.g. 22,80,8000-8100")
+                    help="port scan instead of tracing; takes several hosts and subnets (10.0.0.0/24). PORTS: "
+                         "numbers, ranges, service names and groups, e.g. 22,8000-8100,https,db "
+                         f"(groups: {', '.join(PORT_GROUPS)}; default top)")
+    ap.add_argument("--banner", action="store_true",
+                    help="scan: identify open TCP ports by their greeting, HTTP Server header or TLS version "
+                         "(on its own it starts a scan of the common ports)")
+    ap.add_argument("--json", action="store_true", help="scan: print the results as JSON")
+    ap.add_argument("--threads", type=int_range(1, 500), default=SCAN_THREADS, metavar="N",
+                    help=f"scan: probes at once (default {SCAN_THREADS}); lower it if a host limits its replies")
     ap.add_argument("--scan-proto", default=None, metavar="PROTO",
                     help="scan: tcp, udp or tcp,udp (default); on its own it starts a scan of the common ports")
     ap.add_argument("--open-only", action="store_true",
@@ -929,10 +1220,15 @@ def main():
     ap.add_argument("--bind", default="0.0.0.0", metavar="ADDR", help="listen: address to bind (default 0.0.0.0)")
     ap.add_argument("-n", "--no-dns", action="store_true", help="skip reverse DNS")
     args = ap.parse_args()
+    # colors only on a terminal (listen mode prints its messages to stderr), and never with NO_COLOR
+    if os.environ.get("NO_COLOR") or not (sys.stderr if args.listen is not None else sys.stdout).isatty():
+        disable_colors()
     if args.listen is not None:
         if not 1 <= args.listen <= 65535:
             ap.error("--listen port must be 1-65535")
         return run_listen(args.bind, args.listen)
+    if args.scan and not args.hosts and not is_port_spec(args.scan):
+        args.hosts, args.scan = [args.scan], "top"     # `--scan HOST`: argparse took the host as PORTS
     if not args.hosts:
         ap.error("the following arguments are required: host")
     if args.ping_port is not None:      # --ping-port N is shorthand for --ping --port N
@@ -950,35 +1246,48 @@ def main():
     if args.proto is None:
         args.proto = "icmp"
 
-    port_only = args.port is not None or args.scan or args.open_only or args.scan_proto or args.show_closed
-    needs_ping = ((args.ping and args.port is None) or args.mtu
-                  or (args.compare and (len(args.hosts) > 1 and args.proto != "udp" or "icmp" in args.protos))
-                  or (not port_only and not args.compare and args.proto != "udp"))
+    if (args.open_only or args.scan_proto or args.show_closed or args.banner) and not args.scan:
+        args.scan = "top"  # scan options on their own imply a scan
+    if args.json and (not args.scan or args.ping or args.port is not None):
+        ap.error("--json only applies to a port scan: use it with --scan, without --ping or --port")
+    port_only = args.port is not None or args.scan
+    comparing = args.compare or len(args.hosts) > 1
+    if port_only:
+        needs_ping = args.ping and args.port is None
+    elif args.compare and len(args.hosts) == 1 and not args.ping:
+        needs_ping = "icmp" in args.protos
+    else:
+        needs_ping = args.ping or args.mtu or args.proto != "udp"
     check_prereqs(needs_ping)
+    if not sys.stdout.isatty():
+        global show_bars
+        show_bars = False
+        sys.stdout = PlainWriter(sys.stdout)
+        atexit.register(sys.stdout.finish)
     if args.output:
         try:
             sys.stdout = Tee(sys.stdout, args.output)
         except OSError as e:
             sys.exit(f"error: cannot write {args.output}: {e}")
         atexit.register(sys.stdout.close)
-    comparing = args.compare or len(args.hosts) > 1
     if comparing and (args.live or args.mtu):
         sys.exit("error: --live and --mtu cannot be combined with compare mode")
 
-    targets = [(h, resolve(h)) for h in args.hosts]
+    scan_only = args.scan and not args.ping and args.port is None
+    targets = expand_hosts(args.hosts) if scan_only else [(h, resolve(h)) for h in args.hosts]
     try:
-        if (args.open_only or args.scan_proto or args.show_closed) and not args.scan:
-            args.scan = "top"  # scan options on their own imply a scan
+        if scan_only:
+            return run_scan(args, targets)
         if args.ping or args.scan or args.port is not None:
             if len(targets) > 1:
-                sys.exit("error: --ping/--scan/--port take a single host")
+                sys.exit("error: --ping and --port take a single host")
             rc = 0
             if args.ping:
                 rc = run_ping(args, targets[0][1])
             if args.scan:
                 if args.ping:
                     print()
-                run_scan(args, targets[0][1])
+                run_scan(args, targets[:1])
             if args.port is not None and not args.ping:   # with --ping, --port is the ping target
                 if args.scan:
                     print()
@@ -989,6 +1298,7 @@ def main():
             return 0
 
         host, target = targets[0]
+        rc = 0
         if args.live:
             # discover the path silently; the live view is the only output
             sys.stdout.write(f"{DIM}Discovering path to {target} ...{RESET}")
@@ -998,13 +1308,15 @@ def main():
             if not hops or not any(h["ip"] for h in hops):
                 sys.exit(f"error: no hops discovered towards {target}")
         else:
-            hops, _reached = run_single(args, host, target)
+            hops, reached = run_single(args, host, target)
+            rc = 0 if reached else 1
         hop_ips = [h["ip"] for h in hops]
         if args.mtu:
             discover_mtu(args, target, hop_ips)
         if args.live and hops:
             time.sleep(1)
             run_live(args, target, hop_ips, make_sender(args.proto, target, args))
+        return rc
     except KeyboardInterrupt:
         sys.stdout.write("\r\033[K")
         print(f"{YELLOW}Interrupted.{RESET}")
